@@ -97,9 +97,9 @@
         "downloadUrl": "https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi",
         "versionSource": "installer"
       },
-      "currentVersion": "157.0.8103.39",
-      "previousVersion": "154.0.8037.58",
-      "availableVersion": "158.0.8127.89",
+      "currentVersion": "158.0.8127.89",
+      "previousVersion": "157.0.8103.39",
+      "availableVersion": null,
       "package": {
         "setupFile": "googlechromestandaloneenterprise64.msi",
         "downloadUrl": "https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi",
