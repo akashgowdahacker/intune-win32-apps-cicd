@@ -105,12 +105,12 @@
         "downloadUrl": "https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi",
         "upgradeBehavior": "in-place",
         "installCommand": "msiexec /i googlechromestandaloneenterprise64.msi /qn /norestart",
-        "uninstallCommand": "msiexec /x {807524DE-67B8-3922-BB35-773E5AFB6EBB} /qn /norestart",
+        "uninstallCommand": "msiexec /x {E94F55F9-267C-3458-B5CB-6E93F2B66055} /qn /norestart",
         "installExperience": "system",
         "restartBehavior": "suppress",
         "detectionRule": {
           "type": "msi",
-          "productCode": "{807524DE-67B8-3922-BB35-773E5AFB6EBB}"
+          "productCode": "{E94F55F9-267C-3458-B5CB-6E93F2B66055}"
         },
         "requirements": {
           "minimumOS": "W10-21H2",
