@@ -54,7 +54,7 @@
       },
       "currentVersion": "26.06",
       "previousVersion": "26.05",
-      "availableVersion": null,
+      "availableVersion": "26.06",
       "assignments": [
         {
           "groupId": "70fa4f45-c587-4799-b409-ef4a3ad4a2bf",
@@ -99,7 +99,7 @@
       },
       "currentVersion": "158.0.8127.89",
       "previousVersion": "157.0.8103.39",
-      "availableVersion": null,
+      "availableVersion": "158.0.8127.108",
       "package": {
         "setupFile": "googlechromestandaloneenterprise64.msi",
         "downloadUrl": "https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi",
