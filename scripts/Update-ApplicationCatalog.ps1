@@ -1,12 +1,67 @@
 [CmdletBinding()]
 param(
-    [string]$CatalogPath = "$PSScriptRoot\..\apps\applications.json",
-    [string]$DownloadRoot = "$PSScriptRoot\..\downloads",
+    [string]$CatalogPath,
+    [string]$DownloadRoot,
     [string]$ApplicationId,
     [switch]$Apply
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($CatalogPath)) {
+    $CatalogPath = Join-Path $PSScriptRoot '..\apps\applications.json'
+}
+if ([string]::IsNullOrWhiteSpace($DownloadRoot)) {
+    $DownloadRoot = Join-Path $PSScriptRoot '..\downloads'
+}
+
+function Invoke-WithRetry {
+    param(
+        [Parameter(Mandatory)][scriptblock]$ScriptBlock,
+        [Parameter(Mandatory)][string]$Operation,
+        [int]$MaxAttempts = 3,
+        [int]$DelaySeconds = 3
+    )
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            return & $ScriptBlock
+        }
+        catch {
+            if ($attempt -ge $MaxAttempts) {
+                throw
+            }
+            Write-Warning "$Operation failed on attempt $attempt/$MaxAttempts ($($_.Exception.Message)). Retrying in $DelaySeconds second(s)..."
+            Start-Sleep -Seconds ($DelaySeconds * $attempt)
+        }
+    }
+}
+
+function Update-InstallCommandSetupFile {
+    param(
+        [AllowNull()][string]$InstallCommand,
+        [AllowNull()][string]$OldSetupFile,
+        [Parameter(Mandatory)][string]$NewSetupFile
+    )
+
+    if ([string]::IsNullOrWhiteSpace($InstallCommand) -or
+        [string]::IsNullOrWhiteSpace($OldSetupFile) -or
+        $OldSetupFile -ceq $NewSetupFile) {
+        return $InstallCommand
+    }
+
+    $pattern = [regex]::Escape($OldSetupFile)
+    if ([regex]::IsMatch($InstallCommand, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        return [regex]::Replace(
+            $InstallCommand,
+            $pattern,
+            [System.Text.RegularExpressions.MatchEvaluator] { param($m) $NewSetupFile },
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+        )
+    }
+
+    return $InstallCommand
+}
+
 $catalog = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json
 $applications = if ($ApplicationId) {
     @($catalog.applications | Where-Object id -eq $ApplicationId)
@@ -26,15 +81,18 @@ if (-not $ApplicationId) {
         Write-Host "Skipping $pendingCount application(s) pending vendor validation."
     }
 }
-New-Item -ItemType Directory -Path $DownloadRoot -Force | Out-Null
+
 $githubHeaders = @{ 'User-Agent' = 'intune-packaging'; 'Accept' = 'application/vnd.github+json' }
 if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
     $githubHeaders.Authorization = "Bearer $($env:GITHUB_TOKEN)"
 }
 
+$summaryRows = New-Object System.Collections.Generic.List[string]
 foreach ($app in $applications) {
     if ($app.source.type -eq 'github-release') {
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$($app.source.repository)/releases/latest" -Headers $githubHeaders
+        $release = Invoke-WithRetry -Operation "$($app.id) GitHub release lookup" -ScriptBlock {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/$($app.source.repository)/releases/latest" -Headers $githubHeaders
+        }
         $asset = $release.assets | Where-Object { $_.name -match $app.source.assetRegex } | Select-Object -First 1
         if (-not $asset) { throw "$($app.id): no release asset matched $($app.source.assetRegex)" }
         $assetName = $asset.name
@@ -77,13 +135,36 @@ foreach ($app in $applications) {
     }
     $match = if ($versionPattern) { [regex]::Match($assetName, $versionPattern) } else { $null }
     if ($app.source.versionSource -eq 'installer') {
-        $probePath = Join-Path $DownloadRoot $assetName
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $probePath -UseBasicParsing
-        $metadataJson = & "$PSScriptRoot\Get-InstallerMetadata.ps1" -InstallerPath $probePath -InstallerType $app.installerType
-        if ([string]::IsNullOrWhiteSpace(($metadataJson -join ''))) {
-            throw "$($app.id): installer metadata returned no version."
+        New-Item -ItemType Directory -Path $DownloadRoot -Force | Out-Null
+        $probePath = Join-Path $DownloadRoot "$($app.id)-probe-$assetName"
+        try {
+            Invoke-WithRetry -Operation "$($app.id) installer probe download" -ScriptBlock {
+                Invoke-WebRequest -Uri $downloadUrl -OutFile $probePath -UseBasicParsing
+            }
+            if ($app.source.sha256) {
+                $actualHash = (Get-FileHash -LiteralPath $probePath -Algorithm SHA256).Hash
+                if ($actualHash -ine $app.source.sha256) {
+                    throw "$($app.id): probed installer SHA-256 '$actualHash' did not match the catalog value."
+                }
+            }
+            if ($app.source.signerSubject) {
+                $signature = Get-AuthenticodeSignature -FilePath $probePath
+                if ($signature.Status -ne 'Valid' -or
+                    $signature.SignerCertificate.Subject -notlike "*$($app.source.signerSubject)*") {
+                    throw "$($app.id): probed installer signature is invalid or is not signed by '$($app.source.signerSubject)'."
+                }
+            }
+            $metadataJson = & "$PSScriptRoot\Get-InstallerMetadata.ps1" -InstallerPath $probePath -InstallerType $app.installerType
+            if ([string]::IsNullOrWhiteSpace(($metadataJson -join ''))) {
+                throw "$($app.id): installer metadata returned no version."
+            }
+            $newVersion = (($metadataJson -join [Environment]::NewLine) | ConvertFrom-Json).version
         }
-        $newVersion = (($metadataJson -join [Environment]::NewLine) | ConvertFrom-Json).version
+        finally {
+            if (Test-Path -LiteralPath $probePath) {
+                Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     elseif (
         -not $match.Success -or
@@ -101,22 +182,53 @@ foreach ($app in $applications) {
             $newVersion = $match.Groups['version'].Value
         }
     }
+
     if (-not ($app.package.PSObject.Properties.Name -contains 'downloadUrl')) {
         $app.package | Add-Member -NotePropertyName 'downloadUrl' -NotePropertyValue $null
     }
     if (-not ($app.PSObject.Properties.Name -contains 'availableVersion')) {
         $app | Add-Member -NotePropertyName 'availableVersion' -NotePropertyValue $null
     }
-    $app.package.setupFile = $assetName
-    $app.package.downloadUrl = $downloadUrl
+
+    $currentVer = [version]$app.currentVersion
+    $availableVer = [version]$newVersion
+    $isNewer = $availableVer -gt $currentVer
+    $packageNeedsInit = [string]::IsNullOrWhiteSpace($app.package.setupFile) -or [string]::IsNullOrWhiteSpace($app.package.downloadUrl)
+
     $app.availableVersion = $newVersion
     Write-Host "$($app.id): deployed=$($app.currentVersion), available=$newVersion"
 
-    if ($Apply -and ([version]$newVersion -gt [version]$app.currentVersion)) {
-        $app.previousVersion = $app.currentVersion
-        $app.currentVersion = $newVersion
-        $app.availableVersion = $null
+    $statusNote = if ($isNewer) { 'Update available' } else { 'Up to date' }
+    if (($Apply -and $isNewer) -or $packageNeedsInit) {
+        $previousSetupFile = $app.package.setupFile
+        $app.package.setupFile = $assetName
+        $app.package.downloadUrl = $downloadUrl
+        if (-not $app.package.installScript) {
+            $app.package.installCommand = Update-InstallCommandSetupFile `
+                -InstallCommand $app.package.installCommand `
+                -OldSetupFile $previousSetupFile `
+                -NewSetupFile $assetName
+        }
+        if ($Apply -and $isNewer) {
+            $app.previousVersion = $app.currentVersion
+            $app.currentVersion = $newVersion
+            $app.availableVersion = $null
+            $statusNote = "Applied ($($app.previousVersion) -> $($app.currentVersion))"
+        }
     }
+
+    $summaryRows.Add("| ``$($app.id)`` | $($app.currentVersion) | $newVersion | $statusNote |")
 }
 
 $catalog | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $CatalogPath -Encoding utf8
+
+if ($env:GITHUB_STEP_SUMMARY -and $summaryRows.Count -gt 0) {
+    $modeLabel = if ($Apply) { 'Apply updates' } else { 'Check only' }
+    $lines = @(
+        "### Catalog Update ($modeLabel)",
+        "",
+        "| Application | Catalog Version | Latest Vendor Version | Status |",
+        "| --- | --- | --- | --- |"
+    ) + $summaryRows
+    $lines -join "`n" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+}

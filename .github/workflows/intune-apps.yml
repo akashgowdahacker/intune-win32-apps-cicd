@@ -20,6 +20,11 @@ on:
         required: true
         default: false
         type: boolean
+      dry_run:
+        description: Preview Intune deployment actions without modifying Intune
+        required: true
+        default: false
+        type: boolean
       application_id:
         description: Select one packageable app or all apps that passed validation
         required: true
@@ -39,37 +44,32 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: intune-apps-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   update:
     if: github.event_name == 'schedule' || inputs.update_catalog || inputs.package || inputs.deploy
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Check vendor releases
+      - name: Check or apply vendor releases
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
           APPLICATION_ID: ${{ inputs.application_id }}
+          APPLY_UPDATES: ${{ github.event_name == 'workflow_dispatch' && (inputs.update_catalog || inputs.deploy) }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:APPLICATION_ID) -or $env:APPLICATION_ID -eq 'all-validated') {
-            .\scripts\Update-ApplicationCatalog.ps1
+          $params = @{}
+          if (-not [string]::IsNullOrWhiteSpace($env:APPLICATION_ID) -and $env:APPLICATION_ID -ne 'all-validated') {
+            $params.ApplicationId = $env:APPLICATION_ID
           }
-          else {
-            .\scripts\Update-ApplicationCatalog.ps1 -ApplicationId $env:APPLICATION_ID
+          if ($env:APPLY_UPDATES -eq 'true') {
+            $params.Apply = $true
           }
-      - name: Apply catalog update
-        if: github.event_name == 'workflow_dispatch' && (inputs.update_catalog || inputs.deploy)
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          APPLICATION_ID: ${{ inputs.application_id }}
-        run: |
-          if ($env:APPLICATION_ID -eq 'all-validated') {
-            .\scripts\Update-ApplicationCatalog.ps1 -Apply
-          }
-          else {
-            .\scripts\Update-ApplicationCatalog.ps1 -ApplicationId $env:APPLICATION_ID -Apply
-          }
+          .\scripts\Update-ApplicationCatalog.ps1 @params
       - name: Commit catalog state
         shell: pwsh
         run: |
@@ -86,11 +86,17 @@ jobs:
     needs: update
     if: always() && github.event_name == 'workflow_dispatch' && (inputs.package || inputs.deploy) && (needs.update.result == 'success' || needs.update.result == 'skipped')
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-      - name: Package applications
+      - name: Cache IntuneWinAppUtil
+        uses: actions/cache@v4
+        with:
+          path: .tools/IntuneWinAppUtil.exe
+          key: intunewinapputil-${{ runner.os }}-v1
+      - name: Package and smoke-test applications
         shell: pwsh
         env:
           APPLICATION_ID: ${{ inputs.application_id }}
@@ -103,10 +109,46 @@ jobs:
             $apps = @($catalog.applications | Where-Object id -eq $env:APPLICATION_ID)
           }
           if ($apps.Count -eq 0) { throw "No packageable application found for '$env:APPLICATION_ID'." }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            @(
+              "### Packaging & Smoke Tests",
+              "",
+              "| Application | Version | Setup File | Smoke Test | Duration |",
+              "| --- | --- | --- | --- | --- |"
+            ) -join "`n" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+          $failures = New-Object System.Collections.Generic.List[string]
           foreach ($app in $apps) {
             $outputDirectory = ".\artifacts\$($app.id)"
-            .\scripts\Package-IntuneApplication.ps1 -Application $app -CatalogPath .\apps\applications.json -OutputDirectory $outputDirectory
-            .\scripts\Test-IntuneInstaller.ps1 -Application $app -InstallerPath (Join-Path $outputDirectory "source\$($app.package.setupFile)")
+            $logDirectory = Join-Path $outputDirectory 'logs'
+            try {
+              .\scripts\Package-IntuneApplication.ps1 `
+                -Application $app `
+                -CatalogPath .\apps\applications.json `
+                -OutputDirectory $outputDirectory `
+                -ToolPath '.\.tools\IntuneWinAppUtil.exe' | Out-Null
+              $smokeResult = .\scripts\Test-IntuneInstaller.ps1 -Application $app -InstallerPath (Join-Path $outputDirectory "source\$($app.package.setupFile)") -LogDirectory $logDirectory
+              $statusText = if ($smokeResult.status -eq 'skipped') {
+                "Skipped ($($smokeResult.reason))"
+              }
+              else {
+                "Passed"
+              }
+              if ($env:GITHUB_STEP_SUMMARY) {
+                "| ``$($app.id)`` | $($app.currentVersion) | ``$($app.package.setupFile)`` | $statusText | $($smokeResult.durationSeconds)s |" |
+                  Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+              }
+            }
+            catch {
+              $errMessage = $_.Exception.Message
+              Write-Error "Packaging/smoke-test failed for '$($app.id)': $errMessage" -ErrorAction Continue
+              $failures.Add("$($app.id): $errMessage")
+              if ($env:GITHUB_STEP_SUMMARY) {
+                $safeErr = ($errMessage -replace '\|', '/' -replace '\r?\n', ' ')
+                "| ``$($app.id)`` | $($app.currentVersion) | ``$($app.package.setupFile)`` | Failed: $safeErr | - |" |
+                  Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+              }
+            }
           }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -116,16 +158,33 @@ jobs:
             git commit -m "chore: persist detected installer metadata"
             git push
           }
-      - uses: actions/upload-artifact@v4
+          if ($failures.Count -gt 0) {
+            throw "Packaging or smoke testing failed for $($failures.Count) application(s): $($failures -join '; ')"
+          }
+      - name: Upload Intune Win32 packages and manifests
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: intune-packages
-          path: artifacts/**/*.intunewin
+          path: |
+            artifacts/**/package/*.intunewin
+            artifacts/**/package/package-manifest.json
+          if-no-files-found: ignore
           retention-days: 14
+      - name: Upload smoke-test failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-failure-logs
+          path: artifacts/**/logs/*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   deploy:
     needs: package
     if: always() && github.event_name == 'workflow_dispatch' && inputs.deploy && needs.package.result == 'success'
     runs-on: windows-latest
+    timeout-minutes: 30
     environment: intune-production
     steps:
       - uses: actions/checkout@v4
@@ -142,6 +201,7 @@ jobs:
           INTUNE_CLIENT_ID: ${{ secrets.INTUNE_CLIENT_ID }}
           INTUNE_CLIENT_SECRET: ${{ secrets.INTUNE_CLIENT_SECRET }}
           APPLICATION_ID: ${{ inputs.application_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           $catalog = Get-Content .\apps\applications.json -Raw | ConvertFrom-Json
           if ($env:APPLICATION_ID -eq 'all-validated') {
@@ -151,6 +211,39 @@ jobs:
             $apps = @($catalog.applications | Where-Object id -eq $env:APPLICATION_ID)
           }
           if ($apps.Count -eq 0) { throw "No packageable application found for '$env:APPLICATION_ID'." }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $modeNote = if ($env:DRY_RUN -eq 'true') { ' (Dry Run)' } else { '' }
+            @(
+              "### Intune Deployment$modeNote",
+              "",
+              "| Application | Version | Intune App ID | Action | Stale Versions |",
+              "| --- | --- | --- | --- | --- |"
+            ) -join "`n" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+          $failures = New-Object System.Collections.Generic.List[string]
           foreach ($app in $apps) {
-            .\scripts\Deploy-IntuneApplication.ps1 -ApplicationId $app.id -CatalogPath .\apps\applications.json -PackageRoot .\artifacts
+            try {
+              $deployParams = @{
+                ApplicationId = $app.id
+                CatalogPath   = '.\apps\applications.json'
+                PackageRoot   = '.\artifacts'
+              }
+              if ($env:DRY_RUN -eq 'true') {
+                $deployParams.DryRun = $true
+              }
+              .\scripts\Deploy-IntuneApplication.ps1 @deployParams | Out-Null
+            }
+            catch {
+              $errMessage = $_.Exception.Message
+              Write-Error "Deployment failed for '$($app.id)': $errMessage" -ErrorAction Continue
+              $failures.Add("$($app.id): $errMessage")
+              if ($env:GITHUB_STEP_SUMMARY) {
+                $safeErr = ($errMessage -replace '\|', '/' -replace '\r?\n', ' ')
+                "| ``$($app.id)`` | $($app.currentVersion) | - | Failed: $safeErr | - |" |
+                  Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+              }
+            }
+          }
+          if ($failures.Count -gt 0) {
+            throw "Intune deployment failed for $($failures.Count) application(s): $($failures -join '; ')"
           }

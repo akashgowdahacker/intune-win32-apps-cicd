@@ -1,10 +1,17 @@
 [CmdletBinding()]
 param(
-    [string]$CatalogPath = "$PSScriptRoot\..\apps\applications.json",
-    [string]$WorkflowPath = "$PSScriptRoot\..\.github\workflows\intune-apps.yml"
+    [string]$CatalogPath,
+    [string]$WorkflowPath
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($CatalogPath)) {
+    $CatalogPath = Join-Path $PSScriptRoot '..\apps\applications.json'
+}
+if ([string]::IsNullOrWhiteSpace($WorkflowPath)) {
+    $WorkflowPath = Join-Path $PSScriptRoot '..\.github\workflows\intune-apps.yml'
+}
+
 $catalog = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json
 if ($catalog.schemaVersion -ne 1) {
     throw "Unsupported catalog schema version '$($catalog.schemaVersion)'."
@@ -19,6 +26,10 @@ if ($duplicateIds.Count -gt 0) {
 }
 
 $supportedSourceTypes = @('github-release', 'direct-url', 'winscp-download')
+$supportedMinOs = @('W10-21H2', 'W10-22H2', 'W11-21H2', 'W11-22H2', 'W11-23H2', 'W11-24H2')
+$supportedDetectionTypes = @('file', 'msi', 'registry')
+$supportedOperators = @('equal', 'notEqual', 'greaterThan', 'greaterThanOrEqual', 'lessThan', 'lessThanOrEqual')
+
 foreach ($app in $catalog.applications) {
     if ([string]::IsNullOrWhiteSpace($app.id) -or
         [string]::IsNullOrWhiteSpace($app.displayName) -or
@@ -57,10 +68,19 @@ foreach ($app in $catalog.applications) {
             throw "$($app.id): active application is missing '$property'."
         }
     }
+    if ($app.installerType -notin @('msi', 'exe')) {
+        throw "$($app.id): unsupported installerType '$($app.installerType)'."
+    }
     foreach ($property in 'setupFile', 'downloadUrl', 'installCommand', 'uninstallCommand') {
         if ([string]::IsNullOrWhiteSpace($app.package.$property)) {
             throw "$($app.id): active application is missing package.$property."
         }
+    }
+    if ($app.package.installExperience -notin @('system', 'user')) {
+        throw "$($app.id): unsupported package.installExperience '$($app.package.installExperience)'."
+    }
+    if ($app.package.restartBehavior -notin @('suppress', 'allow', 'basedOnReturnCode', 'force')) {
+        throw "$($app.id): unsupported package.restartBehavior '$($app.package.restartBehavior)'."
     }
     if ($app.package.installScript) {
         $installScriptName = [IO.Path]::GetFileName($app.package.installScript)
@@ -70,15 +90,75 @@ foreach ($app in $catalog.applications) {
             throw "$($app.id): package.installScript must name an existing script used by package.installCommand."
         }
     }
+    else {
+        $setupFileEscaped = [regex]::Escape($app.package.setupFile)
+        if ($app.package.installCommand -notmatch $setupFileEscaped) {
+            throw "$($app.id): package.installCommand ('$($app.package.installCommand)') does not reference package.setupFile ('$($app.package.setupFile)')."
+        }
+    }
+
     if (-not $app.package.detectionRule) {
         throw "$($app.id): active application is missing package.detectionRule."
     }
-    if ($app.package.detectionRule.type -eq 'msi' -and
-        [string]::IsNullOrWhiteSpace($app.package.detectionRule.productCode)) {
-        throw "$($app.id): MSI detection requires a productCode."
+    $rule = $app.package.detectionRule
+    if ($rule.type -notin $supportedDetectionTypes) {
+        throw "$($app.id): unsupported detection rule type '$($rule.type)'."
     }
-    if ($app.package.detectionRule.type -notin @('file', 'msi')) {
-        throw "$($app.id): unsupported detection rule type '$($app.package.detectionRule.type)'."
+    if ($rule.type -eq 'msi') {
+        if ([string]::IsNullOrWhiteSpace($rule.productCode) -or
+            $rule.productCode -notmatch '^\{[0-9a-fA-F-]{36}\}$') {
+            throw "$($app.id): MSI detection requires a valid GUID productCode."
+        }
+    }
+    elseif ($rule.type -eq 'file') {
+        if ([string]::IsNullOrWhiteSpace($rule.path) -or [string]::IsNullOrWhiteSpace($rule.fileOrFolderName)) {
+            throw "$($app.id): file detection requires path and fileOrFolderName."
+        }
+        $fileMethod = if ($rule.detectionMethod) { $rule.detectionMethod } else { 'exists' }
+        if ($fileMethod -notin @('exists', 'version')) {
+            throw "$($app.id): unsupported file detectionMethod '$fileMethod'."
+        }
+        if ($rule.operator -and $rule.operator -notin $supportedOperators) {
+            throw "$($app.id): unsupported file detection operator '$($rule.operator)'."
+        }
+    }
+    elseif ($rule.type -eq 'registry') {
+        if ([string]::IsNullOrWhiteSpace($rule.keyPath)) {
+            throw "$($app.id): registry detection requires keyPath."
+        }
+        $regMethod = if ($rule.detectionMethod) { $rule.detectionMethod } else { 'exists' }
+        if ($regMethod -notin @('exists', 'string', 'version', 'integer')) {
+            throw "$($app.id): unsupported registry detectionMethod '$regMethod'."
+        }
+        if ($regMethod -ne 'exists' -and [string]::IsNullOrWhiteSpace($rule.valueName)) {
+            throw "$($app.id): registry detection method '$regMethod' requires valueName."
+        }
+    }
+
+    if (-not $app.package.requirements) {
+        throw "$($app.id): active application is missing package.requirements."
+    }
+    if ($app.package.requirements.minimumOS -notin $supportedMinOs) {
+        throw "$($app.id): unsupported requirements.minimumOS '$($app.package.requirements.minimumOS)'."
+    }
+    if ($app.package.requirements.architecture -notin @('x86', 'x64', 'All')) {
+        throw "$($app.id): unsupported requirements.architecture '$($app.package.requirements.architecture)'."
+    }
+    if ([int]$app.package.requirements.minimumDiskSpaceInMB -le 0) {
+        throw "$($app.id): requirements.minimumDiskSpaceInMB must be greater than zero."
+    }
+
+    foreach ($assignment in (@($app.assignments) + @($app.pilotAssignments))) {
+        if ($null -eq $assignment) { continue }
+        if ($assignment.groupId -notmatch '^[0-9a-fA-F-]{36}$') {
+            throw "$($app.id): assignment has invalid Entra groupId '$($assignment.groupId)'."
+        }
+        if ($assignment.intent -notin @('available', 'required', 'uninstall')) {
+            throw "$($app.id): assignment has unsupported intent '$($assignment.intent)'."
+        }
+        if ($assignment.notifications -and $assignment.notifications -notin @('showAll', 'showReboot', 'hideAll')) {
+            throw "$($app.id): assignment has unsupported notifications '$($assignment.notifications)'."
+        }
     }
 }
 
@@ -106,6 +186,15 @@ if ($bulkOption.Count -ne 1) {
 if ($workflow -notmatch '(?m)^\s+ref:\s+\$\{\{\s*github\.ref\s*\}\}\s*$') {
     throw 'Package and deployment jobs must check out the workflow ref instead of hardcoding main.'
 }
+if ($workflow -notmatch '(?m)^concurrency:\s*$') {
+    throw 'The Intune workflow must declare a concurrency group to prevent catalog commit races.'
+}
+if ($workflow -notmatch '(?m)^\s+dry_run:\s*$') {
+    throw 'The Intune workflow must expose a dry_run input for safe deployment previews.'
+}
+if ($workflow -notmatch 'package-manifest\.json') {
+    throw 'The Intune workflow must upload package-manifest.json alongside .intunewin packages.'
+}
 
 foreach ($scriptPath in Get-ChildItem -LiteralPath "$PSScriptRoot" -Filter '*.ps1' -File) {
     $tokens = $null
@@ -119,8 +208,95 @@ foreach ($scriptPath in Get-ChildItem -LiteralPath "$PSScriptRoot" -Filter '*.ps
         throw "$($scriptPath.Name): $($parseErrors[0].Message)"
     }
 }
-if ($workflow -notmatch '(?m)^\s+\.\s*\\scripts\\Test-IntuneInstaller\.ps1\s+-Application\s+\$app') {
+if ($workflow -notmatch '(?m)^\s+(?:\$\w+\s*=\s*)?\.\s*\\scripts\\Test-IntuneInstaller\.ps1\s+-Application\s+\$app') {
     throw 'The Intune packaging job must smoke-test each installer before deployment.'
+}
+
+# Regression check: verify display-name matching does not collide across sibling apps (e.g. "7-Zip" vs "7-Zip x86")
+$deployAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'Deploy-IntuneApplication.ps1'),
+    [ref]$null,
+    [ref]$null
+)
+$matchFnAst = $deployAst.FindAll(
+    { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-IntuneAppDisplayNameMatch' },
+    $true
+) | Select-Object -First 1
+if (-not $matchFnAst) {
+    throw 'Deploy-IntuneApplication.ps1 must define Test-IntuneAppDisplayNameMatch.'
+}
+Invoke-Expression $matchFnAst.Extent.Text
+if (-not (Test-IntuneAppDisplayNameMatch -CandidateName '7-Zip' -ExpectedName '7-Zip') -or
+    -not (Test-IntuneAppDisplayNameMatch -CandidateName '7-Zip (26.06)' -ExpectedName '7-Zip') -or
+    (Test-IntuneAppDisplayNameMatch -CandidateName '7-Zip x86' -ExpectedName '7-Zip') -or
+    (Test-IntuneAppDisplayNameMatch -CandidateName '7-Zip x86 (26.06)' -ExpectedName '7-Zip')) {
+    throw 'Test-IntuneAppDisplayNameMatch failed sibling-app isolation regression test.'
+}
+
+# Regression check: verify package-manifest.json SHA-256 verification detects tampering
+$manifestFnAst = $deployAst.FindAll(
+    { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-PackageManifestIntegrity' },
+    $true
+) | Select-Object -First 1
+if (-not $manifestFnAst) {
+    throw 'Deploy-IntuneApplication.ps1 must define Assert-PackageManifestIntegrity.'
+}
+Invoke-Expression $manifestFnAst.Extent.Text
+$manifestTestRoot = Join-Path ([IO.Path]::GetTempPath()) ("manifest-test-" + [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $manifestTestRoot -Force | Out-Null
+    $fakePkg = Join-Path $manifestTestRoot 'sample.intunewin'
+    Set-Content -LiteralPath $fakePkg -Value 'valid-intunewin-bytes' -Encoding ascii
+    $goodHash = (Get-FileHash -LiteralPath $fakePkg -Algorithm SHA256).Hash
+    $fakeApp = [pscustomobject]@{ id = 'sample-app'; currentVersion = '1.2.3' }
+    $manifestPath = Join-Path $manifestTestRoot 'package-manifest.json'
+    [pscustomobject]@{
+        applicationId   = 'sample-app'
+        version         = '1.2.3'
+        intunewinFile   = 'sample.intunewin'
+        intunewinSha256 = $goodHash
+    } | ConvertTo-Json | Set-Content -LiteralPath $manifestPath -Encoding utf8
+    Assert-PackageManifestIntegrity -PackageFile (Get-Item -LiteralPath $fakePkg) -Application $fakeApp
+
+    Set-Content -LiteralPath $fakePkg -Value 'tampered-bytes' -Encoding ascii
+    $tamperCaught = $false
+    try {
+        Assert-PackageManifestIntegrity -PackageFile (Get-Item -LiteralPath $fakePkg) -Application $fakeApp
+    }
+    catch {
+        $tamperCaught = $_.Exception.Message -like '*does not match manifest checksum*'
+    }
+    if (-not $tamperCaught) {
+        throw 'Assert-PackageManifestIntegrity failed to reject a tampered .intunewin package.'
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $manifestTestRoot) {
+        Remove-Item -LiteralPath $manifestTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Regression check: verify installCommand setupFile synchronization helper
+$updateAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'Update-ApplicationCatalog.ps1'),
+    [ref]$null,
+    [ref]$null
+)
+$syncFnAst = $updateAst.FindAll(
+    { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-InstallCommandSetupFile' },
+    $true
+) | Select-Object -First 1
+if (-not $syncFnAst) {
+    throw 'Update-ApplicationCatalog.ps1 must define Update-InstallCommandSetupFile.'
+}
+Invoke-Expression $syncFnAst.Extent.Text
+$syncedExe = Update-InstallCommandSetupFile -InstallCommand '7z2603-x64.exe /S' -OldSetupFile '7z2603-x64.exe' -NewSetupFile '7z2606-x64.exe'
+if ($syncedExe -cne '7z2606-x64.exe /S') {
+    throw "Update-InstallCommandSetupFile failed for EXE command: got '$syncedExe'."
+}
+$syncedMsi = Update-InstallCommandSetupFile -InstallCommand 'msiexec /i 7z2603.msi /qn /norestart' -OldSetupFile '7z2603.msi' -NewSetupFile '7z2606.msi'
+if ($syncedMsi -cne 'msiexec /i 7z2606.msi /qn /norestart') {
+    throw "Update-InstallCommandSetupFile failed for MSI command: got '$syncedMsi'."
 }
 
 $pendingApp = $catalog.applications |
@@ -131,6 +307,7 @@ if ($pendingApp) {
     $updateRejected = $false
     try {
         & "$PSScriptRoot\Update-ApplicationCatalog.ps1" `
+            -CatalogPath $CatalogPath `
             -ApplicationId $pendingApp.id `
             -DownloadRoot (Join-Path $guardRoot 'update')
     }

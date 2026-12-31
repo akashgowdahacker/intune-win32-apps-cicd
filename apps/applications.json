@@ -19,8 +19,8 @@
       "previousVersion": "8.9.8",
       "availableVersion": "8.9.9.1",
       "package": {
-        "setupFile": "npp.8.9.9.1.Installer.x64.msi",
-        "downloadUrl": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.msi",
+        "setupFile": "npp.8.9.8.1.Installer.x64.msi",
+        "downloadUrl": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.8.1/npp.8.9.8.1.Installer.x64.msi",
         "upgradeBehavior": "in-place",
         "installCommand": "msiexec /i npp.8.9.8.1.Installer.x64.msi /qn /norestart",
         "uninstallCommand": "msiexec /x {5C6F8543-7EA8-40B9-B78F-04C78300DE7F} /qn /norestart",
@@ -63,10 +63,10 @@
         }
       ],
       "package": {
-        "setupFile": "7z2607-x64.exe",
-        "downloadUrl": "https://github.com/ip7z/7zip/releases/download/26.07/7z2607-x64.exe",
+        "setupFile": "7z2606-x64.exe",
+        "downloadUrl": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe",
         "upgradeBehavior": "in-place",
-        "installCommand": "7z2603-x64.exe /S",
+        "installCommand": "7z2606-x64.exe /S",
         "uninstallCommand": "\"%ProgramFiles%\\7-Zip\\Uninstall.exe\" /S",
         "installExperience": "system",
         "restartBehavior": "suppress",
@@ -138,8 +138,8 @@
       "previousVersion": null,
       "availableVersion": "26.07",
       "package": {
-        "setupFile": "7z2607.msi",
-        "downloadUrl": "https://github.com/ip7z/7zip/releases/download/26.07/7z2607.msi",
+        "setupFile": "7z2603.msi",
+        "downloadUrl": "https://github.com/ip7z/7zip/releases/download/26.03/7z2603.msi",
         "upgradeBehavior": "in-place",
         "installCommand": "msiexec /i 7z2603.msi /qn /norestart",
         "uninstallCommand": "msiexec /x {23170F69-40C1-2701-2603-000001000000} /qn /norestart",

@@ -1,6 +1,7 @@
 artifacts/
 downloads/
 output/
+.tools/
 *.intunewin
 IntuneWinAppUtil.exe
 

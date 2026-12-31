@@ -18,10 +18,16 @@ unauthenticated API rate limits.
 
 The schedule runs twice daily. It only changes the catalog when the manual
 dispatch input `update_catalog` is enabled. Manual runs expose independent
-checkboxes for `update_catalog`, `package`, and `deploy`. Packaging also runs
-automatically when `deploy` is selected because a fresh workflow runner needs
-an artifact. This avoids silently deploying a vendor release from a scheduled
-check. Protect the `intune-production` environment with required reviewers.
+checkboxes for `update_catalog`, `package`, `deploy`, and `dry_run` (which
+previews Intune app creation, staging, and assignment actions without modifying
+Intune). Packaging also runs automatically when `deploy` is selected because a
+fresh workflow runner needs an artifact. Each build verifies Microsoft's
+Authenticode signature on `IntuneWinAppUtil.exe`, emits a SHA-256
+`package-manifest.json` verified again prior to Intune upload, isolates per-app
+failures during `all-validated` runs, uploads diagnostic MSI logs on smoke-test
+failure, and supports optional `pilotAssignments` for staged upgrades. This
+avoids silently deploying a vendor release from a scheduled check. Protect the
+`intune-production` environment with required reviewers.
 
 The n/n-1 retention policy is represented by `currentVersion` and
 `previousVersion`; package artifacts are retained for 14 days. If releases are
@@ -132,10 +138,14 @@ This is a smoke test on GitHub's Windows image, not a substitute for validating
 behavior on managed endpoint models.
 
 The separate **Catalog validation** workflow runs on changes to the catalog,
-scripts, or workflows. It checks catalog fields and unique IDs, confirms the
-Intune selector matches packageable entries, parses all PowerShell scripts, and
-smoke-tests that pending apps are rejected before download or deployment.
-It does not download installers, package apps, or require Intune credentials.
+scripts, or workflows. It checks catalog fields, unique IDs, `installCommand`
+alignment with `setupFile`, assignment GUIDs/intents, requirement rules, and
+detection rules (`msi`, `file` existence/version, and `registry`), confirms the
+Intune selector matches packageable entries and includes concurrency protection,
+parses all PowerShell scripts, runs regression tests for app-name matching and
+filename syncing, and smoke-tests that pending apps are rejected before
+download or deployment. It does not download installers, package apps, or
+require Intune credentials.
 
 Notepad++ and both 7-Zip architectures are discovered from GitHub release
 assets. Chrome uses Google's stable Enterprise MSI URL and reads its version
